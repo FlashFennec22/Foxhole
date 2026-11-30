@@ -30,4 +30,4 @@ Feel free to leave me a tip over on my Ko-Fi: https://ko-fi.com/flashfennec
 
 ## Thanks and considerations
 
-Thanks to my longtime friend RocketKnight1 for his improvements upon my initial implementation and to the Hagezi team whose tireless work makes the internet a better place for all of us.
+Thanks to my longtime friend RocketKnight1 for his improvements upon my initial implementation and to the Hagezi team whose tireless work makes the internet a better place for all of us. Their blocklists can be found here: https://github.com/hagezi/dns-blocklists
