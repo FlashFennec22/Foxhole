@@ -50,7 +50,7 @@ pub struct UpstreamConfig {
     pub timeout_ms: u64,
     /// Plain-UDP last resort if every DoH server is down. Set to [] to never fall back to unencrypted DNS.
     pub fallback: Vec<SocketAddr>,
-    /// DNS-over-HTTPS servers, tried in order. Servers that fail are skipped for 30 s.
+    /// DNS-over-HTTPS servers, tried in order. A server that fails 3 queries in a row is skipped for 30 s.
     pub doh: Vec<DohServer>,
 }
 
