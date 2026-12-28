@@ -1,7 +1,7 @@
 # Foxhole (draft)
 
 Local DNS ad blocker for Windows. Ingests AdGuard-style (`||domain^`), hosts and plain-domain lists;
-defaults to **Hagezi Pro++**. Upstream DNS is DoH (Cloudflare Security) with a plain-UDP fallback.
+defaults to **Hagezi Pro++**. Upstream DNS is DoH only: Cloudflare Security, then Quad9, then DNSBunker.
 
 Requires Windows 10 version 2004 or later (x64).
 
@@ -32,7 +32,8 @@ service starts, and an untrusted config.toml is renamed to config.toml.untrusted
 2. Blocked names (domain + all subdomains) get 0.0.0.0 / :: (A / AAAA) or an empty NOERROR; everything else is forwarded upstream.
    Upstream answers are kept in a 2 MB in-memory cache (least recently used dropped first) for as long as their TTL
    allows, capped at 1 day (1 hour for "no such name"). It is never written to disk and is emptied on network changes.
-   Answers from the plain-UDP fallback are never cached, since anyone on the network path could forge them.
+   If no DoH server answers, the lookup fails (SERVFAIL); there is no unencrypted fallback. The `fallback` setting
+   in config.toml files from 0.1.11 and earlier is ignored.
    Hit/miss counts go to `stats.json` (`cache_hits`, `cache_misses`, `cache_entries`).
 3. Active adapters are pointed at loopback; originals are saved first and restored on stop/off.
    Adapters that appear or change later (Wi-Fi, VPN, docking) are picked up within seconds.

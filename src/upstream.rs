@@ -1,12 +1,11 @@
 use crate::config::UpstreamConfig;
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use std::{
     net::SocketAddr,
     sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
     time::{Duration, Instant},
 };
-use tokio::{net::UdpSocket, time::timeout};
 use tracing::{debug, info, warn};
 
 /// How long a DoH server that keeps failing is skipped before being tried again.
@@ -24,19 +23,12 @@ struct Server {
     fails: AtomicU32,
 }
 
-/// An upstream reply, and whether it came over DoH (encrypted, from a server we authenticated) or
-/// over the plain-UDP fallback, which anyone on the network path can read and forge.
-pub struct Answer {
-    pub wire: Vec<u8>,
-    pub encrypted: bool,
-}
-
-/// Forwards raw DNS packets upstream: DoH servers in order (skipping ones that failed
-/// `FAILS_BEFORE_DOWN` times in a row), then plain UDP as a last resort.
+/// Forwards raw DNS packets upstream over DoH only, trying servers in order. Ones that failed
+/// `FAILS_BEFORE_DOWN` times in a row are left until last. There is deliberately no unencrypted
+/// fallback: if every server fails, so does the lookup.
 pub struct Upstream {
     client: reqwest::Client,
     servers: Vec<Server>,
-    fallback: Vec<SocketAddr>,
     timeout: Duration,
     start: Instant,
 }
@@ -56,7 +48,6 @@ impl Upstream {
         Ok(Self {
             client: b.build()?,
             servers: cfg.doh.iter().map(|s| Server { url: s.url.clone(), down_until: AtomicU64::new(0), fails: AtomicU32::new(0) }).collect(),
-            fallback: cfg.fallback.clone(),
             timeout: Duration::from_millis(cfg.timeout_ms.max(200)),
             start: Instant::now(),
         })
@@ -66,11 +57,12 @@ impl Upstream {
         self.start.elapsed().as_millis() as u64
     }
 
-    pub async fn resolve(&self, packet: &[u8]) -> Result<Answer> {
-        for s in &self.servers {
-            if s.down_until.load(Relaxed) > self.now_ms() {
-                continue; // recently failed: don't make every query wait on it again
-            }
+    pub async fn resolve(&self, packet: &[u8]) -> Result<Vec<u8>> {
+        // Don't make every query wait on servers that recently failed. If nothing else answers,
+        // try them anyway: after a network drop they may all be marked down but working again.
+        let now = self.now_ms();
+        let (up, down): (Vec<_>, Vec<_>) = self.servers.iter().partition(|s| s.down_until.load(Relaxed) <= now);
+        for s in up.into_iter().chain(down) {
             match self.doh(&s.url, packet).await {
                 Ok(r) => {
                     s.fails.store(0, Relaxed);
@@ -78,7 +70,7 @@ impl Upstream {
                     if s.down_until.swap(0, Relaxed) != 0 {
                         info!(server = %s.url, "DoH server recovered");
                     }
-                    return Ok(Answer { wire: r, encrypted: true });
+                    return Ok(r);
                 }
                 Err(e) => {
                     // This query still moves on to the next server; the server itself is only
@@ -96,9 +88,7 @@ impl Upstream {
                 }
             }
         }
-        debug!("no DoH server available, using plain UDP fallback");
-        let wire = self.udp(packet).await?;
-        Ok(Answer { wire, encrypted: false })
+        bail!("all DoH servers failed")
     }
 
     async fn doh(&self, url: &str, packet: &[u8]) -> Result<Vec<u8>> {
@@ -117,23 +107,6 @@ impl Upstream {
             bail!("short DoH response");
         }
         Ok(bytes.to_vec())
-    }
-
-    async fn udp(&self, packet: &[u8]) -> Result<Vec<u8>> {
-        for server in &self.fallback {
-            let attempt = async {
-                let sock = UdpSocket::bind("0.0.0.0:0").await?;
-                sock.send_to(packet, server).await?;
-                let mut buf = vec![0u8; 4096];
-                let (n, _) = timeout(self.timeout, sock.recv_from(&mut buf)).await??;
-                buf.truncate(n);
-                Ok::<_, anyhow::Error>(buf)
-            };
-            if let Ok(r) = attempt.await {
-                return Ok(r);
-            }
-        }
-        Err(anyhow!("all upstreams failed"))
     }
 }
 
@@ -192,13 +165,8 @@ mod tests {
     }
 
     fn upstream(urls: &[String]) -> Upstream {
-        upstream_with_fallback(urls, &[])
-    }
-
-    fn upstream_with_fallback(urls: &[String], fallback: &[SocketAddr]) -> Upstream {
         let cfg = UpstreamConfig {
             timeout_ms: 1000,
-            fallback: fallback.to_vec(),
             doh: urls
                 .iter()
                 .map(|u| DohServer { url: u.clone(), host: "127.0.0.1".into(), ips: vec![] })
@@ -216,11 +184,11 @@ mod tests {
 
         for _ in 1..FAILS_BEFORE_DOWN {
             // Each failed query is still answered by the backup...
-            assert_eq!(up.resolve(&QUERY).await.unwrap().wire, QUERY);
+            assert_eq!(up.resolve(&QUERY).await.unwrap(), QUERY);
             // ...but the primary stays in rotation.
             assert_eq!(up.servers[0].down_until.load(Relaxed), 0);
         }
-        assert_eq!(up.resolve(&QUERY).await.unwrap().wire, QUERY);
+        assert_eq!(up.resolve(&QUERY).await.unwrap(), QUERY);
         assert!(up.servers[0].down_until.load(Relaxed) > up.now_ms(), "third failure marks it down");
         assert_eq!(up.servers[1].fails.load(Relaxed), 0);
     }
@@ -245,31 +213,26 @@ mod tests {
         assert_eq!(up.servers[0].down_until.load(Relaxed), 0);
     }
 
-    /// Plain-DNS stand-in: echoes each query back.
-    async fn udp_server() -> SocketAddr {
-        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let addr = sock.local_addr().unwrap();
-        tokio::spawn(async move {
-            let mut buf = [0u8; 512];
-            while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
-                let _ = sock.send_to(&buf[..n], peer).await;
-            }
-        });
-        addr
+    #[tokio::test]
+    async fn third_server_answers_when_the_first_two_fail() {
+        let bad = Arc::new(AtomicBool::new(true));
+        let urls = [doh_server(bad.clone()).await, doh_server(bad).await, doh_server(Arc::new(AtomicBool::new(false))).await];
+        assert_eq!(upstream(&urls).resolve(&QUERY).await.unwrap(), QUERY);
     }
 
     #[tokio::test]
-    async fn answers_say_whether_they_came_over_doh() {
-        let fail = Arc::new(AtomicBool::new(false));
-        let doh = doh_server(fail.clone()).await;
-        let up = upstream_with_fallback(&[doh], &[udp_server().await]);
+    async fn servers_marked_down_are_retried_when_nothing_else_answers() {
+        let fail = Arc::new(AtomicBool::new(true));
+        let up = upstream(&[doh_server(fail.clone()).await, doh_server(fail.clone()).await]);
 
-        assert!(up.resolve(&QUERY).await.unwrap().encrypted);
+        for _ in 0..FAILS_BEFORE_DOWN {
+            assert!(up.resolve(&QUERY).await.is_err());
+        }
+        assert!(up.servers.iter().all(|s| s.down_until.load(Relaxed) > up.now_ms()));
 
-        // With the only DoH server failing, the answer comes from the plain-UDP fallback.
-        fail.store(true, Relaxed);
-        let a = up.resolve(&QUERY).await.unwrap();
-        assert_eq!(a.wire, QUERY);
-        assert!(!a.encrypted, "came from the plain-UDP fallback");
+        // Service returns well inside the skip window: the next lookup must work.
+        fail.store(false, Relaxed);
+        assert_eq!(up.resolve(&QUERY).await.unwrap(), QUERY);
+        assert_eq!(up.servers[0].down_until.load(Relaxed), 0);
     }
 }
